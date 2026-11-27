@@ -1,7 +1,8 @@
-import { db } from "@/lib/db";
+import { db, withTransaction } from "@/lib/db";
 import { stripe } from "@/lib/stripe";
 import { CREDIT_PACKS, SUBSCRIPTION_PLANS, findPlanByPriceId } from "@/lib/billing-config";
 import { grantCredits, getPurchasedBalance } from "@/lib/credit-ledger";
+import type { Prisma } from "@prisma/client";
 import type Stripe from "stripe";
 
 function requireStripe(): Stripe {
@@ -70,18 +71,33 @@ export async function createBillingPortalSession(userId: string, appUrl: string)
   return portal;
 }
 
-/** Idempotently marks a webhook event as processed. Returns false if it was already handled. */
-async function claimEvent(eventId: string): Promise<boolean> {
+/** True only for the unique-constraint violation that means a Stripe event
+ *  was already claimed by a previous (possibly retried) webhook delivery. */
+function isUniqueConstraintError(err: unknown): boolean {
+  const e = (err ?? {}) as { code?: string };
+  return e.code === "P2002";
+}
+
+/** Idempotently marks a webhook event as processed. Returns false if it was
+ *  already handled. Runs inside the caller's transaction so the claim and the
+ *  credit grant commit (or roll back) atomically. */
+async function claimEvent(tx: Prisma.TransactionClient, eventId: string): Promise<boolean> {
   try {
-    await db.processedStripeEvent.create({ data: { id: eventId } });
+    await tx.processedStripeEvent.create({ data: { id: eventId } });
     return true;
-  } catch {
-    return false; // unique constraint hit -> already processed
+  } catch (err) {
+    if (isUniqueConstraintError(err)) return false; // unique constraint hit -> already processed
+    throw err;
   }
 }
 
-export async function handleCheckoutCompleted(session: Stripe.Checkout.Session, eventId: string) {
-  if (!(await claimEvent(eventId))) return;
+export async function handleCheckoutCompleted(
+  session: Stripe.Checkout.Session,
+  eventId: string,
+  tx?: Prisma.TransactionClient
+) {
+  const c = tx ?? db;
+  if (!(await claimEvent(c, eventId))) return;
 
   const userId = session.metadata?.userId;
   const kind = session.metadata?.kind;
@@ -91,17 +107,24 @@ export async function handleCheckoutCompleted(session: Stripe.Checkout.Session, 
   const pack = CREDIT_PACKS.find((p) => p.id === planId);
   if (!pack) return;
 
-  await grantCredits({
-    userId,
-    amount: pack.credits,
-    type: "PURCHASE",
-    description: `Purchased ${pack.name}`,
-    metadata: { stripeSessionId: session.id, packId: pack.id },
-  });
+  await grantCredits(
+    {
+      userId,
+      amount: pack.credits,
+      type: "PURCHASE",
+      description: `Purchased ${pack.name}`,
+      metadata: { stripeSessionId: session.id, packId: pack.id },
+    },
+    c
+  );
 }
 
-export async function handleInvoicePaid(invoice: Stripe.Invoice, eventId: string) {
-  if (!(await claimEvent(eventId))) return;
+export async function handleInvoicePaid(
+  invoice: Stripe.Invoice,
+  eventId: string,
+  tx?: Prisma.TransactionClient
+) {
+  if (!(await claimEvent(tx ?? db, eventId))) return;
 
   let subscriptionId: string | undefined;
   const subscription = (invoice as Stripe.Invoice & { subscription?: string | Stripe.Subscription }).subscription;
@@ -122,19 +145,22 @@ export async function handleInvoicePaid(invoice: Stripe.Invoice, eventId: string
 
   if (!subscriptionId) return;
 
-  const sub = await db.subscription.findUnique({ where: { stripeSubscriptionId: subscriptionId } });
+  const sub = await (tx ?? db).subscription.findUnique({ where: { stripeSubscriptionId: subscriptionId } });
   if (!sub) return; // will be created by subscription.created handler first
 
   const plan = SUBSCRIPTION_PLANS.find((p) => p.id === sub.planId);
   if (!plan) return;
 
-  await grantCredits({
-    userId: sub.userId,
-    amount: plan.monthlyCredits,
-    type: "SUBSCRIPTION_GRANT",
-    description: `${plan.name} monthly renewal`,
-    metadata: { invoiceId: invoice.id },
-  });
+  await grantCredits(
+    {
+      userId: sub.userId,
+      amount: plan.monthlyCredits,
+      type: "SUBSCRIPTION_GRANT",
+      description: `${plan.name} monthly renewal`,
+      metadata: { invoiceId: invoice.id },
+    },
+    tx ?? db
+  );
 }
 
 export async function upsertSubscriptionFromStripe(subscription: Stripe.Subscription) {

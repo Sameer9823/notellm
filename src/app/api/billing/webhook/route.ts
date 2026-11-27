@@ -7,6 +7,7 @@ import {
   handleInvoicePaid,
   upsertSubscriptionFromStripe,
 } from "@/lib/billing";
+import { withTransaction } from "@/lib/db";
 
 // Stripe requires the raw, unparsed request body to verify the webhook
 // signature, so this route reads req.text() directly — no auth/JSON
@@ -37,10 +38,14 @@ export async function POST(req: Request) {
   try {
     switch (event.type) {
       case "checkout.session.completed":
-        await handleCheckoutCompleted(event.data.object as Stripe.Checkout.Session, event.id);
+        await withTransaction(async (tx) => {
+          await handleCheckoutCompleted(event.data.object as Stripe.Checkout.Session, event.id, tx);
+        });
         break;
       case "invoice.paid":
-        await handleInvoicePaid(event.data.object as Stripe.Invoice, event.id);
+        await withTransaction(async (tx) => {
+          await handleInvoicePaid(event.data.object as Stripe.Invoice, event.id, tx);
+        });
         break;
       case "customer.subscription.created":
       case "customer.subscription.updated":
@@ -52,8 +57,7 @@ export async function POST(req: Request) {
     }
   } catch (err) {
     console.error(`Error handling Stripe event ${event.type}`, err);
-    // Return 200 anyway so Stripe doesn't hammer retries on a bug we've
-    // already logged; alerting on the log line is the real fix path.
+    return NextResponse.json({ error: "Webhook handling failed" }, { status: 500 });
   }
 
   return NextResponse.json({ received: true });

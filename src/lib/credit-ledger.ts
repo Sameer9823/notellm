@@ -21,22 +21,25 @@ export async function getPurchasedBalance(userId: string): Promise<number> {
   return last?.balanceAfter ?? 0;
 }
 
-export async function grantCredits(params: {
-  userId: string;
-  amount: number;
-  type: CreditTransactionType;
-  description: string;
-  metadata?: Record<string, unknown>;
-}) {
+export async function grantCredits(
+  params: {
+    userId: string;
+    amount: number;
+    type: CreditTransactionType;
+    description: string;
+    metadata?: Record<string, unknown>;
+  },
+  tx?: Prisma.TransactionClient
+) {
   const { userId, amount, type, description, metadata } = params;
-  return withTransaction(async (tx) => {
-    const last = await tx.creditTransaction.findFirst({
+  const run = async (t: Prisma.TransactionClient) => {
+    const last = await t.creditTransaction.findFirst({
       where: { userId },
       orderBy: { createdAt: "desc" },
       select: { balanceAfter: true },
     });
     const balanceAfter = (last?.balanceAfter ?? 0) + amount;
-    return tx.creditTransaction.create({
+    return t.creditTransaction.create({
       data: {
         userId,
         type,
@@ -46,7 +49,9 @@ export async function grantCredits(params: {
         metadata: (metadata ?? undefined) as Prisma.InputJsonValue,
       },
     });
-  });
+  };
+  if (tx) return run(tx);
+  return withTransaction(run);
 }
 
 /** Spends from the purchased-credit ledger. Returns null if the balance is
