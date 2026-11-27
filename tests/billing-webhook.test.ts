@@ -24,13 +24,19 @@ vi.mock("@/lib/env", () => ({
   },
 }));
 
-const { db, withTransaction, stripe, isStripeConfigured, setShouldGrantFail, setSubscriptionId, processedEvents, creditTransactions, reset } = vi.hoisted(() => {
+const { db, withTransaction, stripe, isStripeConfigured, setShouldGrantFail, setSubscriptionId, setEvent, setSubscriptionRow, subscriptions, processedEvents, creditTransactions, reset } = vi.hoisted(() => {
   const processedEvents = new Set<string>();
   const creditTransactions: any[] = [];
   let shouldGrantFail = false;
   let subscriptionId = "sub_1";
+  const subscriptions = new Map<string, any>();
   // Serializes transactions like a real transaction would.
   let previous = Promise.resolve();
+
+  let currentEvent = { type: "invoice.paid", data: { object: { id: "in_1", subscription: subscriptionId } }, id: "evt_webhook" };
+  const setEvent = (type: string, object: any, id = "evt_webhook") => {
+    currentEvent = { type, data: { object }, id };
+  };
 
   const invoice = { id: "in_1", subscription: subscriptionId };
   const event = { type: "invoice.paid", data: { object: invoice }, id: "evt_webhook" };
@@ -70,6 +76,7 @@ const { db, withTransaction, stripe, isStripeConfigured, setShouldGrantFail, set
         }
         return null;
       }),
+      updateMany: vi.fn(async () => ({ count: 0 })),
     },
   };
 
@@ -88,13 +95,45 @@ const { db, withTransaction, stripe, isStripeConfigured, setShouldGrantFail, set
     }
   });
 
+  const setSubscriptionRow = (stripeSubscriptionId: string, row: any) => {
+    subscriptions.set(stripeSubscriptionId, { id: stripeSubscriptionId, stripeSubscriptionId, ...row });
+  };
+
   return {
-    db: { $transaction: withTransaction },
+    db: {
+      $transaction: withTransaction,
+      subscription: {
+        updateMany: vi.fn(async ({ where, data }: any) => {
+          let count = 0;
+          for (const row of subscriptions.values()) {
+            if (row.stripeSubscriptionId === where.stripeSubscriptionId) {
+              row.status = data.status;
+              row.cancelAtPeriodEnd = data.cancelAtPeriodEnd;
+              count++;
+            }
+          }
+          return { count };
+        }),
+        upsert: vi.fn(async ({ where, create, update }: any) => {
+          const existing = subscriptions.get(where.stripeSubscriptionId);
+          if (existing) {
+            Object.assign(existing, update);
+            return existing;
+          }
+          const row = { ...create, id: where.stripeSubscriptionId };
+          subscriptions.set(where.stripeSubscriptionId, row);
+          return row;
+        }),
+      },
+    },
     withTransaction,
-    stripe: { webhooks: { constructEvent: vi.fn(() => event) } },
+    stripe: { webhooks: { constructEvent: vi.fn(() => currentEvent) } },
     isStripeConfigured: true,
     setShouldGrantFail: (v: boolean) => { shouldGrantFail = v; },
     setSubscriptionId: (id: string) => { subscriptionId = id; },
+    setEvent,
+    setSubscriptionRow,
+    get subscriptions() { return subscriptions; },
     processedEvents,
     creditTransactions,
     reset: () => {
@@ -102,6 +141,8 @@ const { db, withTransaction, stripe, isStripeConfigured, setShouldGrantFail, set
       creditTransactions.length = 0;
       shouldGrantFail = false;
       subscriptionId = "sub_1";
+      subscriptions.clear();
+      currentEvent = { type: "invoice.paid", data: { object: invoice }, id: "evt_webhook" };
       previous = Promise.resolve();
     },
   };
@@ -196,5 +237,54 @@ describe("POST /api/billing/webhook", () => {
     const userTxs = creditTransactions.filter((t) => t.userId === "user_1");
     expect(userTxs.length).toBe(1);
     expect(userTxs[0].balanceAfter).toBe(1000);
+  });
+
+  it("customer.subscription.deleted with no existing row creates no row and returns 200", async () => {
+    setEvent("customer.subscription.deleted", { id: "sub_missing", cancel_at_period_end: false, metadata: {} }, "evt_deleted");
+
+    const res = await POST(new NextRequest("http://localhost/api/billing/webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+    }));
+    expect(res.status).toBe(200);
+    expect(subscriptions.size).toBe(0);
+  });
+
+  it("customer.subscription.deleted with an existing row sets status CANCELED and returns 200", async () => {
+    setSubscriptionRow("sub_1", { status: "ACTIVE", cancelAtPeriodEnd: false });
+    setEvent("customer.subscription.deleted", { id: "sub_1", cancel_at_period_end: true, metadata: {} }, "evt_deleted_2");
+
+    const res = await POST(new NextRequest("http://localhost/api/billing/webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+    }));
+    expect(res.status).toBe(200);
+
+    const row = subscriptions.get("sub_1");
+    expect(row).toBeDefined();
+    expect(row.status).toBe("CANCELED");
+    expect(row.cancelAtPeriodEnd).toBe(true);
+  });
+
+  it("customer.subscription.created still upserts the subscription row", async () => {
+    setEvent("customer.subscription.created", {
+      id: "sub_new",
+      metadata: { userId: "user_1", planId: "plan_plus" },
+      items: { data: [{ price: { id: "price_plus" }, current_period_end: 1234567890 }] },
+      cancel_at_period_end: false,
+      status: "active",
+    }, "evt_created");
+
+    const res = await POST(new NextRequest("http://localhost/api/billing/webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+    }));
+    expect(res.status).toBe(200);
+
+    const row = subscriptions.get("sub_new");
+    expect(row).toBeDefined();
+    expect(row.userId).toBe("user_1");
+    expect(row.planId).toBe("plan_plus");
+    expect(row.status).toBe("ACTIVE");
   });
 });

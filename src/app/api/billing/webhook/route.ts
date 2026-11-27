@@ -5,6 +5,7 @@ import { serverEnv } from "@/lib/env";
 import {
   handleCheckoutCompleted,
   handleInvoicePaid,
+  markSubscriptionCanceled,
   upsertSubscriptionFromStripe,
 } from "@/lib/billing";
 import { withTransaction } from "@/lib/db";
@@ -49,8 +50,10 @@ export async function POST(req: Request) {
         break;
       case "customer.subscription.created":
       case "customer.subscription.updated":
-      case "customer.subscription.deleted":
         await upsertSubscriptionFromStripe(event.data.object as Stripe.Subscription);
+        break;
+      case "customer.subscription.deleted":
+        await markSubscriptionCanceled(event.data.object as Stripe.Subscription);
         break;
       default:
         break;

@@ -152,11 +152,21 @@ export async function handleInvoicePaid(
   );
 }
 
+/** Marks a subscription canceled without ever creating a row. Used for
+ *  customer.subscription.deleted so a deleted account's subscription can't
+ *  be recreated by a late-arriving webhook after the user's data is gone.
+ *  If no row matches, this is a no-op. */
+export async function markSubscriptionCanceled(subscription: Stripe.Subscription) {
+  await db.subscription.updateMany({
+    where: { stripeSubscriptionId: subscription.id },
+    data: { status: "CANCELED", cancelAtPeriodEnd: subscription.cancel_at_period_end },
+  });
+}
+
 export async function upsertSubscriptionFromStripe(subscription: Stripe.Subscription) {
   const userId = subscription.metadata?.userId;
   const planId = subscription.metadata?.planId;
   const priceId = subscription.items.data[0]?.price.id;
-  if (!userId) return;
 
   const resolvedPlanId = planId ?? findPlanByPriceId(priceId ?? "")?.id ?? "unknown";
   const currentPeriodEnd = subscription.items.data[0]?.current_period_end;
