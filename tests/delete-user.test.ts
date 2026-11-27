@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { deleteUserData } from "@/lib/delete-user";
 
-const { db, withTransaction, stripe, tx, deleteCallCount, cancelCalledWith, setSubscription, setCancelReject, reset } = vi.hoisted(() => {
-  let subByUserId = new Map<string, { stripeSubscriptionId: string | null }>();
+const { db, withTransaction, stripe, tx, deleteCallCount, cancelCalledWith, setSubscription, setCancelReject, setCancelErrorCode, reset } = vi.hoisted(() => {
+  let subByUserId = new Map<string, { stripeSubscriptionId: string | null; status: string }>();
   let cancelReject = false;
+  let cancelErrorCode: string | null = null;
   const cancelCalledWith: string[] = [];
   const deleteCallCount = { n: 0 };
 
@@ -43,6 +44,11 @@ const { db, withTransaction, stripe, tx, deleteCallCount, cancelCalledWith, setS
       cancel: vi.fn(async (id: string) => {
         cancelCalledWith.push(id);
         if (cancelReject) throw new Error("cancel failed");
+        if (cancelErrorCode) {
+          const err: any = new Error("Stripe cancel error");
+          err.code = cancelErrorCode;
+          throw err;
+        }
       }),
     },
   };
@@ -54,13 +60,15 @@ const { db, withTransaction, stripe, tx, deleteCallCount, cancelCalledWith, setS
     tx,
     deleteCallCount: () => deleteCallCount.n,
     cancelCalledWith,
-    setSubscription: (userId: string, stripeSubscriptionId: string | null) => {
-      subByUserId.set(userId, { stripeSubscriptionId });
+    setSubscription: (userId: string, stripeSubscriptionId: string | null, status = "ACTIVE") => {
+      subByUserId.set(userId, { stripeSubscriptionId, status });
     },
     setCancelReject: (v: boolean) => { cancelReject = v; },
+    setCancelErrorCode: (code: string | null) => { cancelErrorCode = code; },
     reset: () => {
       subByUserId = new Map();
       cancelReject = false;
+      cancelErrorCode = null;
       cancelCalledWith.length = 0;
       deleteCallCount.n = 0;
       vi.clearAllMocks();
@@ -106,5 +114,35 @@ describe("deleteUserData", () => {
 
     expect(stripe.subscriptions.cancel).not.toHaveBeenCalled();
     expect(deleteCallCount()).toBeGreaterThan(0);
+  });
+
+  it("skips the cancel call when the subscription status is already cancelled, then deletes", async () => {
+    setSubscription("u1", "sub_1", "CANCELED");
+    await deleteUserData("u1");
+
+    expect(stripe.subscriptions.cancel).not.toHaveBeenCalled();
+    expect(deleteCallCount()).toBeGreaterThan(0);
+    expect(tx.notebook.deleteMany).toHaveBeenCalled();
+  });
+
+  it("treats a resource_missing cancel error as success and still deletes", async () => {
+    setSubscription("u1", "sub_1", "ACTIVE");
+    setCancelErrorCode("resource_missing");
+    await deleteUserData("u1");
+
+    expect(stripe.subscriptions.cancel).toHaveBeenCalledTimes(1);
+    expect(deleteCallCount()).toBeGreaterThan(0);
+    expect(tx.notebook.deleteMany).toHaveBeenCalled();
+  });
+
+  it("aborts with no DB deletes when cancel fails with any other error", async () => {
+    setSubscription("u1", "sub_1", "ACTIVE");
+    setCancelErrorCode("invalid_request_error");
+
+    await expect(deleteUserData("u1")).rejects.toThrow("could not cancel Stripe subscription");
+
+    expect(stripe.subscriptions.cancel).toHaveBeenCalledTimes(1);
+    expect(deleteCallCount()).toBe(0);
+    expect(tx.notebook.deleteMany).not.toHaveBeenCalled();
   });
 });

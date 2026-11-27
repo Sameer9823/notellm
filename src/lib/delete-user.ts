@@ -6,11 +6,25 @@ import { describeError } from "@/lib/utils";
 
 type CloudinaryResourceType = "image" | "video" | "raw";
 
+/** True when a Stripe cancel can be treated as success: the subscription is
+ *  already cancelled or no longer exists, so there is nothing to abort on. */
+function isCancelAlreadyHandledError(err: unknown): boolean {
+  const e = err as { code?: string; message?: string } | undefined;
+  const code = e?.code;
+  const message = (e?.message ?? "").toLowerCase();
+  if (code === "resource_missing") return true; // Stripe: no such subscription
+  if (/already (canceled|cancelled)/.test(message)) return true;
+  if (/no such subscription/.test(message)) return true;
+  return false;
+}
+
 /** Deletes ALL user data irreversibly.
  *
  * Order matters:
  *  1. Cancel the Stripe subscription first — never delete data while billing
  *     is still active. If the cancel fails we abort before touching anything.
+ *     A subscription that is already cancelled (or already gone) is not an
+ *     error — deletion proceeds.
  *  2. Collect source/audio IDs, then strip Qdrant vectors and Cloudinary
  *     assets (best-effort) before the Postgres rows go away, mirroring the
  *     single-notebook/source delete routes.
@@ -21,15 +35,19 @@ export async function deleteUserData(userId: string): Promise<void> {
   if (isStripeConfigured && stripe) {
     const sub = await db.subscription.findUnique({
       where: { userId },
-      select: { stripeSubscriptionId: true },
+      select: { stripeSubscriptionId: true, status: true },
     });
-    if (sub?.stripeSubscriptionId) {
+    if (sub?.stripeSubscriptionId && sub.status !== "CANCELED") {
       try {
         await stripe.subscriptions.cancel(sub.stripeSubscriptionId);
       } catch (err) {
-        throw new Error(
-          `Refusing to delete user data: could not cancel Stripe subscription ${sub.stripeSubscriptionId} (${describeError(err)})`
-        );
+        if (isCancelAlreadyHandledError(err)) {
+          // Already cancelled / no such subscription — treat as success.
+        } else {
+          throw new Error(
+            `Refusing to delete user data: could not cancel Stripe subscription ${sub.stripeSubscriptionId} (${describeError(err)})`
+          );
+        }
       }
     }
   }
