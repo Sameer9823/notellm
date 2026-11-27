@@ -1,4 +1,5 @@
 import { db, withTransaction } from "@/lib/db";
+import { CREDITS_MAX } from "@/lib/credits";
 import { Prisma } from "@prisma/client";
 import type { CreditTransactionType } from "@prisma/client";
 
@@ -33,9 +34,20 @@ export async function grantCredits(
 ) {
   const { userId, amount, type, description, metadata } = params;
   const run = async (t: Prisma.TransactionClient) => {
+    const now = new Date();
+    // Ensure a UserCredits row exists, then lock it so concurrent grants and
+    // spends for the same user serialize on the row (same pattern as
+    // credits.ts: consumeCredits).
+    await t.userCredits.upsert({
+      where: { userId },
+      create: { userId, balance: CREDITS_MAX, windowStart: now },
+      update: {},
+    });
+    await t.$queryRaw`SELECT 1 FROM "UserCredits" WHERE "userId" = ${userId} FOR UPDATE`;
+
     const last = await t.creditTransaction.findFirst({
       where: { userId },
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       select: { balanceAfter: true },
     });
     const balanceAfter = (last?.balanceAfter ?? 0) + amount;
@@ -63,9 +75,20 @@ export async function spendPurchasedCredits(
   description: string
 ) {
   return withTransaction(async (tx) => {
+    const now = new Date();
+    // Ensure a UserCredits row exists, then lock it so concurrent spends for
+    // the same user serialize on the row and can't both read the same
+    // balance (same pattern as credits.ts: consumeCredits).
+    await tx.userCredits.upsert({
+      where: { userId },
+      create: { userId, balance: CREDITS_MAX, windowStart: now },
+      update: {},
+    });
+    await tx.$queryRaw`SELECT 1 FROM "UserCredits" WHERE "userId" = ${userId} FOR UPDATE`;
+
     const last = await tx.creditTransaction.findFirst({
       where: { userId },
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       select: { balanceAfter: true },
     });
     const current = last?.balanceAfter ?? 0;
