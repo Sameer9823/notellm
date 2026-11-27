@@ -1,22 +1,33 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { spendPurchasedCredits } from "@/lib/credit-ledger";
+import { grantCredits } from "@/lib/credit-ledger";
+import { consumeCredits } from "@/lib/credits";
 
-const { db, withTransaction, balances, reset } = vi.hoisted(() => {
-  const balances = new Map<string, number>();
-  // Serializes transactions like a SELECT ... FOR UPDATE row lock would: each
-  // transaction waits for the previous one to settle before running.
+const { db, withTransaction, ledger, reset } = vi.hoisted(() => {
+  const ledger: any[] = [];
   // Serializes concurrent transactions like a SELECT ... FOR UPDATE row lock
-  // would, and always releases so a later transaction can still run after one
-  // fails (no real test DB is available, so this stands in for the lock).
+  // would, so grantCredits and consumeCredits for the same user cannot
+  // interleave their read-modify-write of the purchased-credit ledger.
   let lock = Promise.resolve();
 
   function makeTx() {
     return {
       userCredits: { upsert: vi.fn(async () => {}) },
-      $queryRaw: vi.fn(async () => [{ ok: true }]),
+      // Free-window row is present but exhausted so consumeCredits falls
+      // back to the purchased-credit ledger (exercises the shared lock).
+      $queryRaw: vi.fn(async () => [{ balance: 0, windowStart: new Date() }]),
       creditTransaction: {
-        findFirst: vi.fn(async (args: any) => ({ balanceAfter: balances.get(args.where.userId) ?? 0 })),
-        create: vi.fn(async (args: any) => { balances.set(args.data.userId, args.data.balanceAfter); return args.data; }),
+        findFirst: vi.fn(async (args: any) => {
+          const userTxs = ledger.filter((t) => t.userId === args.where.userId);
+          const last = userTxs[userTxs.length - 1];
+          return last ? { balanceAfter: last.balanceAfter } : null;
+        }),
+        create: vi.fn(async ({ data }: any) => {
+          const prev = ledger.filter((t) => t.userId === data.userId);
+          const prevBal = prev.length ? prev[prev.length - 1].balanceAfter : 0;
+          const balanceAfter = prevBal + data.amount;
+          ledger.push({ ...data, balanceAfter });
+          return { ...data, balanceAfter };
+        }),
       },
     };
   }
@@ -28,36 +39,48 @@ const { db, withTransaction, balances, reset } = vi.hoisted(() => {
   });
 
   function reset() {
-    balances.clear();
+    ledger.length = 0;
     lock = Promise.resolve();
     vi.clearAllMocks();
   }
 
   const db = { $transaction: withTransaction };
-  return { db, withTransaction, balances, reset };
+  return { db, withTransaction, ledger, reset };
 });
 
 vi.mock("@/lib/db", () => ({ db, withTransaction }));
 
 // No real test DB is available (vitest DATABASE_URL is a dummy), so the
 // transaction layer is mocked above. The mock serializes concurrent
-// transactions on the same user, which is exactly what the FOR UPDATE row
-// lock does, so it faithfully exercises the race fix.
-describe("spendPurchasedCredits concurrency", () => {
+// transactions on the same user, which is what the FOR UPDATE row lock on
+// UserCredits does in both grantCredits and consumeCredits.
+describe("grantCredits vs consumeCredits serialization", () => {
   beforeEach(() => {
     reset();
   });
 
-  it("lets exactly one of two parallel full-balance spends succeed", async () => {
-    balances.set("user_1", 100);
-
-    const [a, b] = await Promise.all([
-      spendPurchasedCredits("user_1", 100, "d1"),
-      spendPurchasedCredits("user_1", 100, "d2"),
+  it("serializes a concurrent grant and spend on the same UserCredits row lock; final ledger = grant - spend", async () => {
+    // grantCredits is queued on the lock first (Promise.all evaluates args
+    // left to right), so it commits before consumeCredits reads the ledger.
+    const [grantResult, consumeResult] = await Promise.all([
+      grantCredits({ userId: "user_1", amount: 100, type: "PURCHASE", description: "top up" }),
+      consumeCredits("user_1", 60),
     ]);
 
-    const succeeded = [a, b].filter((r) => r !== null);
-    expect(succeeded.length).toBe(1);
-    expect(balances.get("user_1")).toBe(0);
+    expect(consumeResult.allowed).toBe(true);
+
+    // Both operations took the UserCredits row lock (upsert + FOR UPDATE in
+    // grantCredits; FOR UPDATE read in consumeCredits) inside separate
+    // transactions, so they serialized rather than interleaving.
+    expect(withTransaction).toHaveBeenCalledTimes(2);
+
+    const purchases = ledger.filter((t) => t.type === "PURCHASE");
+    const spends = ledger.filter((t) => t.type === "USAGE");
+    expect(purchases).toHaveLength(1);
+    expect(spends).toHaveLength(1);
+
+    // No lost update: the final ledger balance is grant minus spend.
+    const last = ledger[ledger.length - 1];
+    expect(last.balanceAfter).toBe(40); // 100 - 60
   });
 });

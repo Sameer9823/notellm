@@ -152,7 +152,7 @@ export async function consumeCredits(
       // src/lib/credit-ledger.ts), unlike the window balance above.
       const last = await tx.creditTransaction.findFirst({
         where: { userId },
-        orderBy: { createdAt: "desc" },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         select: { balanceAfter: true },
       });
       const purchased = last?.balanceAfter ?? 0;
