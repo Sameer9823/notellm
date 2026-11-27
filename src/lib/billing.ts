@@ -71,24 +71,13 @@ export async function createBillingPortalSession(userId: string, appUrl: string)
   return portal;
 }
 
-/** True only for the unique-constraint violation that means a Stripe event
- *  was already claimed by a previous (possibly retried) webhook delivery. */
-function isUniqueConstraintError(err: unknown): boolean {
-  const e = (err ?? {}) as { code?: string };
-  return e.code === "P2002";
-}
-
-/** Idempotently marks a webhook event as processed. Returns false if it was
- *  already handled. Runs inside the caller's transaction so the claim and the
- *  credit grant commit (or roll back) atomically. */
+/** Idempotently marks a webhook event as processed. Returns true if this
+ *  delivery was the first to claim the event, false if it was already
+ *  handled. Uses createMany(skipDuplicates) so a duplicate never aborts the
+ *  surrounding Postgres transaction (unlike create + P2002 catch). */
 async function claimEvent(tx: Prisma.TransactionClient, eventId: string): Promise<boolean> {
-  try {
-    await tx.processedStripeEvent.create({ data: { id: eventId } });
-    return true;
-  } catch (err) {
-    if (isUniqueConstraintError(err)) return false; // unique constraint hit -> already processed
-    throw err;
-  }
+  const r = await tx.processedStripeEvent.createMany({ data: [{ id: eventId }], skipDuplicates: true });
+  return r.count === 1;
 }
 
 export async function handleCheckoutCompleted(
