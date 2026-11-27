@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { deleteUserData } from "@/lib/delete-user";
+import { deleteMemoriesByUser } from "@/lib/qdrant";
 
 const { db, withTransaction, stripe, tx, deleteCallCount, cancelCalledWith, setSubscription, setCancelReject, setCancelErrorCode, reset } = vi.hoisted(() => {
   let subByUserId = new Map<string, { stripeSubscriptionId: string | null; status: string }>();
@@ -79,7 +80,7 @@ const { db, withTransaction, stripe, tx, deleteCallCount, cancelCalledWith, setS
 vi.mock("@/lib/db", () => ({ db, withTransaction }));
 vi.mock("@/lib/stripe", () => ({ stripe, isStripeConfigured: true }));
 vi.mock("@/lib/cloudinary", () => ({ cloudinaryEnabled: vi.fn(() => true), destroyAsset: vi.fn() }));
-vi.mock("@/lib/qdrant", () => ({ deleteBySource: vi.fn() }));
+vi.mock("@/lib/qdrant", () => ({ deleteBySource: vi.fn(), deleteMemoriesByUser: vi.fn() }));
 
 describe("deleteUserData", () => {
   beforeEach(() => {
@@ -133,6 +134,14 @@ describe("deleteUserData", () => {
     expect(stripe.subscriptions.cancel).toHaveBeenCalledTimes(1);
     expect(deleteCallCount()).toBeGreaterThan(0);
     expect(tx.notebook.deleteMany).toHaveBeenCalled();
+  });
+
+  it("calls deleteMemoriesByUser with the user id", async () => {
+    setSubscription("u1", null);
+    await deleteUserData("u1");
+
+    expect(deleteMemoriesByUser).toHaveBeenCalledTimes(1);
+    expect(deleteMemoriesByUser).toHaveBeenCalledWith("u1");
   });
 
   it("aborts with no DB deletes when cancel fails with any other error", async () => {

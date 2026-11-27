@@ -1,7 +1,7 @@
 import { db, withTransaction } from "@/lib/db";
 import { stripe, isStripeConfigured } from "@/lib/stripe";
 import { cloudinaryEnabled, destroyAsset } from "@/lib/cloudinary";
-import { deleteBySource } from "@/lib/qdrant";
+import { deleteBySource, deleteMemoriesByUser } from "@/lib/qdrant";
 import { describeError } from "@/lib/utils";
 
 type CloudinaryResourceType = "image" | "video" | "raw";
@@ -80,14 +80,52 @@ export async function deleteUserData(userId: string): Promise<void> {
     }
   }
 
-  // External cleanup (best-effort) before Postgres deletes.
+  // External cleanup (best-effort) before Postgres deletes. Every failure is
+  // logged with context but never aborts deletion.
+  const cloudinaryOps = [
+    ...storageAssets.map(({ publicId, resourceType }) => ({
+      label: "cloudinary asset",
+      id: publicId,
+      promise: destroyAsset(publicId, resourceType),
+    })),
+    ...audioPublicIds.map((publicId) => ({
+      label: "cloudinary audio",
+      id: publicId,
+      promise: destroyAsset(publicId, "video"),
+    })),
+  ];
   if (cloudinaryEnabled()) {
-    await Promise.allSettled(
-      storageAssets.map(({ publicId, resourceType }) => destroyAsset(publicId, resourceType))
-    );
-    await Promise.allSettled(audioPublicIds.map((publicId) => destroyAsset(publicId, "video")));
+    const settled = await Promise.allSettled(cloudinaryOps.map((o) => o.promise));
+    settled.forEach((result, i) => {
+      if (result.status === "rejected") {
+        // eslint-disable-next-line no-console
+        console.error(
+          `[delete-user] cleanup failed for ${cloudinaryOps[i].label} ${cloudinaryOps[i].id}:`,
+          describeError(result.reason)
+        );
+      }
+    });
   }
-  await Promise.allSettled(sourceIds.map((sourceId) => deleteBySource(sourceId)));
+  const qdrantSettled = await Promise.allSettled(
+    sourceIds.map((sourceId) => deleteBySource(sourceId))
+  );
+  qdrantSettled.forEach((result, i) => {
+    if (result.status === "rejected") {
+      // eslint-disable-next-line no-console
+      console.error(
+        `[delete-user] cleanup failed for qdrant source ${sourceIds[i]}:`,
+        describeError(result.reason)
+      );
+    }
+  });
+
+  // Remove the user's memory vectors from Qdrant before Postgres deletes.
+  try {
+    await deleteMemoriesByUser(userId);
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.error(`[delete-user] cleanup failed for qdrant memories ${userId}:`, describeError(err));
+  }
 
   // 3. DB deletes in dependency order (children first), notebooks last.
   await withTransaction(async (tx) => {

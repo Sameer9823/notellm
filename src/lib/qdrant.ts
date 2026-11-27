@@ -204,6 +204,15 @@ export async function deleteMemoryVector(id: string) {
   await qdrant.delete(MEMORY_COLLECTION, { wait: true, points: [id] });
 }
 
+/** Deletes every memory vector for a user from the memory collection. */
+export async function deleteMemoriesByUser(userId: string) {
+  await ensureMemoryCollection();
+  await qdrant.delete(MEMORY_COLLECTION, {
+    wait: true,
+    filter: { must: [{ key: "userId", match: { value: userId } }] },
+  });
+}
+
 /** Semantic search over a single user's memories, seeded by the current
  *  chat turn's embedding — replaces a flat recency window so older-but-
  *  relevant facts don't fall out of context once a user has many memories. */
