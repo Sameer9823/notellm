@@ -80,6 +80,9 @@ export const RATE_LIMITS = {
   voiceMessages: { limit: 20, windowSec: 60 },
   billingCheckout: { limit: 5, windowSec: 60 },
   billingPortal: { limit: 5, windowSec: 60 },
+  // Minting a signed upload authorizes a direct Cloudinary upload — cap per
+  // user so one account can't burn unlimited signature/bandwidth budget.
+  cloudinarySignature: { limit: 20, windowSec: 60 },
 } as const;
 
 /** Builds a standard 429 response with the headers clients expect. */

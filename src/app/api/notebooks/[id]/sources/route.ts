@@ -182,7 +182,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       // Accept either storagePublicId ending with .pdf OR storagePath ending with .pdf
       // (Cloudinary unsigned upload with "Use filename: true" preset may return
       // a public_id based on the original filename instead of our explicit public_id).
-      const expectedPrefix = `footnote/sources/${notebookId}/`;
+      const expectedPrefix = `footnote/${userId}/${notebookId}/`;
       const publicIdValid = data.storagePublicId.startsWith(expectedPrefix) &&
         (data.storagePublicId.endsWith(".pdf") || data.storagePath.endsWith(".pdf"));
       if (!publicIdValid) {
@@ -203,7 +203,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       if (!data.storagePath.startsWith("https://res.cloudinary.com/")) {
         return NextResponse.json({ error: "Invalid file reference" }, { status: 400 });
       }
-      const expectedPrefix = `footnote/sources/${notebookId}/`;
+      const expectedPrefix = `footnote/${userId}/${notebookId}/`;
       if (!data.storagePublicId.startsWith(expectedPrefix)) {
         return NextResponse.json({ error: "Invalid file reference" }, { status: 400 });
       }

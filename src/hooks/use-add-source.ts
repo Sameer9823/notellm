@@ -50,20 +50,17 @@ export function useAddSource(notebookId: string, onAdded: () => void) {
 
     if (!cloudName || !apiKey) return null; // not configured -> caller falls back to multipart
 
-    // Get signature from our API (uses server-side API secret)
-    const folder = `footnote/sources/${notebookId}`;
-    // public_id is just the UUID + extension — Cloudinary prepends `folder`
-    // automatically, so including it here would double the path.
-    const ext = file.name.substring(file.name.lastIndexOf("."));
-    const publicId = `${crypto.randomUUID()}${ext}`;
+    // Get signature from our API (uses server-side API secret). The folder is
+    // built server-side as footnote/<userId>/<subfolder>; we only suggest the
+    // notebookId as the subfolder and use the folder the API returns.
     const sigRes = await fetch(
-      `/api/cloudinary/upload-signature?folder=${encodeURIComponent(folder)}&resourceType=${encodeURIComponent(resourceType)}&publicId=${encodeURIComponent(publicId)}`
+      `/api/cloudinary/upload-signature?subfolder=${encodeURIComponent(notebookId)}&resourceType=${encodeURIComponent(resourceType)}`
     );
     if (!sigRes.ok) {
       const err = await sigRes.json().catch(() => ({}));
       throw new Error(err.error || "Failed to get upload signature");
     }
-    const { signature, timestamp, api_key } = await sigRes.json();
+    const { signature, timestamp, api_key, folder } = await sigRes.json();
 
     const cloudForm = new FormData();
     cloudForm.append("file", file);
@@ -71,7 +68,6 @@ export function useAddSource(notebookId: string, onAdded: () => void) {
     cloudForm.append("timestamp", timestamp.toString());
     cloudForm.append("signature", signature);
     cloudForm.append("folder", folder);
-    cloudForm.append("public_id", publicId);
 
     const up = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`, {
       method: "POST",

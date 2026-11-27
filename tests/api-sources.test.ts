@@ -156,8 +156,8 @@ describe("POST /api/notebooks/[id]/sources", () => {
         type: "IMAGE" as SourceType,
         title: "chart.jpg",
         fileSizeBytes: 1024,
-        storagePath: "https://res.cloudinary.com/sthv3md8/image/upload/v123/footnote/sources/nb_test/abc123.jpg",
-        storagePublicId: "footnote/sources/nb_test/abc123.jpg",
+        storagePath: "https://res.cloudinary.com/sthv3md8/image/upload/v123/footnote/user_test/nb_test/abc123.jpg",
+        storagePublicId: "footnote/user_test/nb_test/abc123.jpg",
       });
       const res = await POST(req, { params: Promise.resolve({ id: "nb_test" }) });
 
@@ -190,7 +190,7 @@ describe("POST /api/notebooks/[id]/sources", () => {
         title: "chart.jpg",
         fileSizeBytes: 1024,
         storagePath: "https://evil.com/image.jpg",
-        storagePublicId: "footnote/sources/nb_test/abc123.jpg",
+        storagePublicId: "footnote/user_test/nb_test/abc123.jpg",
       });
       const res = await POST(req, { params: Promise.resolve({ id: "nb_test" }) });
       expect(res.status).toBe(400);
@@ -215,7 +215,7 @@ describe("POST /api/notebooks/[id]/sources", () => {
         title: "chart.jpg",
         fileSizeBytes: 50 * 1024 * 1024,
         storagePath: "https://res.cloudinary.com/sthv3md8/image/upload/v123/abc.jpg",
-        storagePublicId: "footnote/sources/nb_test/abc.jpg",
+        storagePublicId: "footnote/user_test/nb_test/abc.jpg",
       });
       const res = await POST(req, { params: Promise.resolve({ id: "nb_test" }) });
       expect(res.status).toBe(400);
