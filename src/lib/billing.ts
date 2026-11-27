@@ -146,7 +146,7 @@ export async function handleInvoicePaid(
   if (!subscriptionId) return;
 
   const sub = await (tx ?? db).subscription.findUnique({ where: { stripeSubscriptionId: subscriptionId } });
-  if (!sub) return; // will be created by subscription.created handler first
+  if (!sub) throw new Error("subscription not synced yet"); // webhook retries until subscription.created fires
 
   const plan = SUBSCRIPTION_PLANS.find((p) => p.id === sub.planId);
   if (!plan) return;
