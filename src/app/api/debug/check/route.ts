@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { timingSafeEqual } from "node:crypto";
 import { db } from "@/lib/db";
 import { redis } from "@/lib/redis";
 import { qdrant } from "@/lib/qdrant";
@@ -63,7 +64,7 @@ async function checkOpenAIEmbedding(): Promise<CheckResult> {
 
 async function checkQdrant(): Promise<CheckResult> {
   try {
-    const collections = await qdrant.getCollections();
+    await qdrant.getCollections();
     return { ok: true };
   } catch (err: any) {
     return { ok: false, error: `${err?.name ?? "Error"}: ${err?.message ?? String(err)}` };
@@ -117,11 +118,11 @@ async function checkVoiceSession(): Promise<CheckResult> {
 }
 
 export async function GET(req: NextRequest) {
-  const key = req.nextUrl.searchParams.get("key");
-  const expectedKey = process.env.DEBUG_KEY;
+  const key = req.headers.get("x-debug-key") ?? "";
+  const expectedKey = process.env.DEBUG_KEY ?? "";
 
-  if (!expectedKey || key !== expectedKey) {
-    return NextResponse.json({ error: "Unauthorized — set ?key=DEBUG_KEY" }, { status: 401 });
+  if (!expectedKey || key.length !== expectedKey.length || !timingSafeEqual(Buffer.from(key), Buffer.from(expectedKey))) {
+    return NextResponse.json({ error: "Unauthorized — set the x-debug-key header" }, { status: 401 });
   }
 
   const envCheck = envPresence();
