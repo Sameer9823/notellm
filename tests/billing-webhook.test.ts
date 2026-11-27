@@ -24,28 +24,28 @@ vi.mock("@/lib/env", () => ({
   },
 }));
 
-const { db, withTransaction, stripe, isStripeConfigured, setShouldGrantFail, processedEvents, creditTransactions, reset } = vi.hoisted(() => {
+const { db, withTransaction, stripe, isStripeConfigured, setShouldGrantFail, setSubscriptionId, processedEvents, creditTransactions, reset } = vi.hoisted(() => {
   const processedEvents = new Set<string>();
   const creditTransactions: any[] = [];
   let shouldGrantFail = false;
+  let subscriptionId = "sub_1";
   // Serializes transactions like a real transaction would.
   let previous = Promise.resolve();
 
-  const invoice = { id: "in_1", subscription: "sub_1" };
+  const invoice = { id: "in_1", subscription: subscriptionId };
   const event = { type: "invoice.paid", data: { object: invoice }, id: "evt_webhook" };
 
   const tx = {
     userCredits: { upsert: vi.fn(async () => {}) },
     $queryRaw: vi.fn(async () => [{ ok: true }]),
     processedStripeEvent: {
-      create: vi.fn(async ({ data }: any) => {
-        if (processedEvents.has(data.id)) {
-          const err: any = new Error("Unique constraint failed on processedStripeEvent");
-          err.code = "P2002";
-          throw err;
+      createMany: vi.fn(async ({ data }: any) => {
+        const id = data[0].id;
+        if (processedEvents.has(id)) {
+          return { count: 0 }; // skipDuplicates: duplicate is a no-op, never aborts the tx
         }
-        processedEvents.add(data.id);
-        return data;
+        processedEvents.add(id);
+        return { count: 1 };
       }),
     },
     creditTransaction: {
@@ -65,8 +65,8 @@ const { db, withTransaction, stripe, isStripeConfigured, setShouldGrantFail, pro
     },
     subscription: {
       findUnique: vi.fn(async ({ where }: any) => {
-        if (where.stripeSubscriptionId === "sub_1") {
-          return { id: "s1", userId: "user_1", stripeSubscriptionId: "sub_1", planId: "plan_plus", status: "ACTIVE" };
+        if (where.stripeSubscriptionId === subscriptionId) {
+          return { id: "s1", userId: "user_1", stripeSubscriptionId: subscriptionId, planId: "plan_plus", status: "ACTIVE" };
         }
         return null;
       }),
@@ -94,12 +94,14 @@ const { db, withTransaction, stripe, isStripeConfigured, setShouldGrantFail, pro
     stripe: { webhooks: { constructEvent: vi.fn(() => event) } },
     isStripeConfigured: true,
     setShouldGrantFail: (v: boolean) => { shouldGrantFail = v; },
+    setSubscriptionId: (id: string) => { subscriptionId = id; },
     processedEvents,
     creditTransactions,
     reset: () => {
       processedEvents.clear();
       creditTransactions.length = 0;
       shouldGrantFail = false;
+      subscriptionId = "sub_1";
       previous = Promise.resolve();
     },
   };
@@ -140,5 +142,59 @@ describe("POST /api/billing/webhook", () => {
     const userTxs = creditTransactions.filter((t) => t.userId === "user_1");
     expect(userTxs.length).toBe(1);
     expect(userTxs[0].balanceAfter).toBe(1000); // plan_plus.monthlyCredits
+  });
+
+  it("returns 500 when invoice.paid arrives before subscription.created, then grants exactly once on retry", async () => {
+    // No subscription row synced yet -> claim commits, then the throw rolls
+    // back the tx (undoing the claim), route returns 500, Stripe retries.
+    setSubscriptionId("sub_missing");
+
+    const req1 = new NextRequest("http://localhost/api/billing/webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+    });
+    const res1 = await POST(req1);
+    expect(res1.status).toBe(500);
+    expect(processedEvents.size).toBe(0);
+
+    // Retry after subscription.created has synced the row.
+    setSubscriptionId("sub_1");
+    const req2 = new NextRequest("http://localhost/api/billing/webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+    });
+    const res2 = await POST(req2);
+    expect(res2.status).toBe(200);
+    expect(processedEvents.has("evt_webhook")).toBe(true);
+    expect(processedEvents.size).toBe(1);
+
+    const userTxs = creditTransactions.filter((t) => t.userId === "user_1");
+    expect(userTxs.length).toBe(1);
+    expect(userTxs[0].balanceAfter).toBe(1000);
+  });
+
+  it("treats a duplicate webhook event as a no-op returning 200 (skipDuplicates)", async () => {
+    // First delivery claims and grants.
+    const req1 = new NextRequest("http://localhost/api/billing/webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+    });
+    const res1 = await POST(req1);
+    expect(res1.status).toBe(200);
+    expect(processedEvents.size).toBe(1);
+
+    // Duplicate delivery with the same event id: createMany skipDuplicates
+    // returns count 0, handleInvoicePaid returns early, no second grant.
+    const req2 = new NextRequest("http://localhost/api/billing/webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+    });
+    const res2 = await POST(req2);
+    expect(res2.status).toBe(200);
+    expect(processedEvents.size).toBe(1);
+
+    const userTxs = creditTransactions.filter((t) => t.userId === "user_1");
+    expect(userTxs.length).toBe(1);
+    expect(userTxs[0].balanceAfter).toBe(1000);
   });
 });
