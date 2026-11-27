@@ -287,4 +287,38 @@ describe("POST /api/billing/webhook", () => {
     expect(row.planId).toBe("plan_plus");
     expect(row.status).toBe("ACTIVE");
   });
+
+  it("customer.subscription.created with no metadata.userId returns 200 and writes no row", async () => {
+    setEvent("customer.subscription.created", {
+      id: "sub_no_user",
+      metadata: {},
+      items: { data: [{ price: { id: "price_plus" }, current_period_end: 1234567890 }] },
+      cancel_at_period_end: false,
+      status: "active",
+    }, "evt_created_nouser");
+
+    const res = await POST(new NextRequest("http://localhost/api/billing/webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+    }));
+    expect(res.status).toBe(200);
+    expect(subscriptions.size).toBe(0);
+  });
+
+  it("customer.subscription.updated with no metadata.userId returns 200 and writes no row", async () => {
+    setEvent("customer.subscription.updated", {
+      id: "sub_no_user_2",
+      metadata: {},
+      items: { data: [{ price: { id: "price_plus" }, current_period_end: 1234567890 }] },
+      cancel_at_period_end: false,
+      status: "active",
+    }, "evt_updated_nouser");
+
+    const res = await POST(new NextRequest("http://localhost/api/billing/webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+    }));
+    expect(res.status).toBe(200);
+    expect(subscriptions.size).toBe(0);
+  });
 });

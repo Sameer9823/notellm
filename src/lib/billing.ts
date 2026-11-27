@@ -167,6 +167,7 @@ export async function upsertSubscriptionFromStripe(subscription: Stripe.Subscrip
   const userId = subscription.metadata?.userId;
   const planId = subscription.metadata?.planId;
   const priceId = subscription.items.data[0]?.price.id;
+  if (!userId) return;
 
   const resolvedPlanId = planId ?? findPlanByPriceId(priceId ?? "")?.id ?? "unknown";
   const currentPeriodEnd = subscription.items.data[0]?.current_period_end;
